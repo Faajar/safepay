@@ -6,10 +6,12 @@ $deploy = json_decode(@file_get_contents(base_path('blockchain/deployments.json'
 
 return [
     'rpc' => env('SAFEPAY_RPC', $deploy['rpc'] ?? 'http://127.0.0.1:8545'),
+    'public_rpc' => env('SAFEPAY_PUBLIC_RPC', env('SAFEPAY_RPC', $deploy['rpc'] ?? 'http://127.0.0.1:8545')),
     'chain_id' => (int) env('SAFEPAY_CHAIN_ID', $deploy['chainId'] ?? 31337),
-    // 'manual' = server tanda tangan pakai akun Hardhat (tanpa MetaMask).
+    // 'dummy'  = wallet dummy + simulasi smart contract 100% di server (tanpa MetaMask & tanpa node eksternal).
+    // 'manual' = server tanda tangan pakai akun Hardhat lokal (tanpa MetaMask).
     // 'wallet' = pengguna tanda tangan sendiri lewat MetaMask di browser.
-    'mode' => env('SAFEPAY_MODE', 'manual'),
+    'mode' => env('SAFEPAY_MODE', 'dummy'),
     'token' => env('SAFEPAY_TOKEN', $deploy['token'] ?? ''),
     'escrow' => env('SAFEPAY_ESCROW', $deploy['escrow'] ?? ''),
     'arbiter' => env('SAFEPAY_ARBITER', $deploy['arbiter'] ?? ''),

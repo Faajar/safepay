@@ -61,7 +61,7 @@ switch (spec.action) {
     break;
   case "dispute":
     out.tx_hash = await send(
-      escrow.connect(signerOf(spec.buyer)).raiseDispute(id, spec.reason ?? "Barang tidak sesuai deskripsi"),
+      escrow.connect(signerOf(spec.actor ?? spec.buyer)).raiseDispute(id, spec.reason ?? "Barang tidak sesuai deskripsi"),
     );
     break;
   case "resolve":

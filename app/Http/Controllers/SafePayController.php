@@ -9,9 +9,11 @@ use App\Models\Order;
 use App\Models\User;
 use App\Models\Wallet;
 use App\Services\ChainReader;
+use App\Services\DummyChainService;
 use App\Services\PaymentService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Validation\Rule;
 
 /**
  * Satu controller untuk seluruh alur demo. Server hanya baca blockchain;
@@ -36,7 +38,13 @@ class SafePayController extends Controller
     public function __construct(
         private ChainReader $reader,
         private PaymentService $chain,
+        private DummyChainService $dummy,
     ) {}
+
+    private function isDummy(): bool
+    {
+        return config('safepay.mode') === 'dummy';
+    }
 
     public function home()
     {
@@ -46,6 +54,53 @@ class SafePayController extends Controller
     public function login()
     {
         return view('auth.login');
+    }
+
+    public function register()
+    {
+        return view('auth.register');
+    }
+
+    public function storeUser(Request $request)
+    {
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:100'],
+            'email' => ['required', 'email', 'max:255', 'unique:users,email'],
+            'password' => ['required', 'string', 'min:6', 'confirmed'],
+            'role' => ['required', 'in:buyer,seller,auditor'],
+            'wallet_address' => ['nullable', 'regex:/^0x[a-fA-F0-9]{40}$/'],
+        ]);
+
+        $address = ! empty($data['wallet_address']) ? strtolower($data['wallet_address']) : null;
+
+        if ($address && Wallet::where('wallet_address', $address)->exists()) {
+            return back()
+                ->withInput($request->except('password', 'password_confirmation'))
+                ->withErrors(['wallet_address' => 'Alamat wallet ini sudah terdaftar pada akun lain.']);
+        }
+
+        $user = User::create([
+            'name' => $data['name'],
+            'email' => strtolower($data['email']),
+            'password' => $data['password'],
+            'role' => $data['role'],
+        ]);
+
+        if ($address) {
+            Wallet::create([
+                'user_id' => $user->id,
+                'wallet_address' => $address,
+            ]);
+        }
+
+        Auth::login($user);
+        $request->session()->regenerate();
+
+        $msg = $address
+            ? "Akun {$user->name} berhasil dibuat."
+            : "Akun {$user->name} berhasil dibuat. Klik Connect MetaMask di kanan atas untuk menautkan wallet.";
+
+        return redirect()->route('dashboard')->with('status', $msg);
     }
 
     public function authenticate(Request $request)
@@ -76,31 +131,40 @@ class SafePayController extends Controller
     public function dashboard()
     {
         $user = Auth::user();
+        $user->loadMissing('wallet');
 
-        $orders = Order::with(['buyer.wallet', 'seller.wallet', 'escrow.transactions'])
+        $orders = Order::with(['buyer.wallet', 'seller.wallet', 'escrow.transactions', 'escrow.dispute'])
             ->when($user->hasRole('buyer'), fn ($q) => $q->where('buyer_id', $user->id))
             ->when($user->hasRole('seller'), fn ($q) => $q->where('seller_id', $user->id))
             ->latest()
             ->get();
 
+        $myAddress = $user->address();
+
         return view('dashboard', [
             'user' => $user,
             'orders' => $this->attachChain($orders),
-            'sellers' => User::where('role', 'seller')->get(),
+            'sellers' => $user->hasRole('buyer')
+                ? User::with('wallet')->where('role', 'seller')->get()
+                : collect(),
             'mode' => config('safepay.mode'),
             // Dipakai tombol Bayar: satu deadline Unix yang masih berlaku.
             'deadline' => now()->addSeconds(self::DEADLINE)->timestamp,
             'chainBalance' => $this->safeBalance(),
             // Saldo pengguna dibaca dari kontrak token, bukan dari MySQL.
-            'myBalance' => $user->address() ? $this->safeBalanceOf($user->address()) : null,
+            'myBalance' => $myAddress ? $this->safeBalanceOf($myAddress) : null,
         ]);
     }
 
-    /** Saldo mIDR satu wallet. Null kalau node tidak bisa dibaca. */
+    /** Saldo USDT satu wallet. Null kalau node tidak bisa dibaca. */
     private function safeBalanceOf(?string $holder): ?int
     {
         if (! $holder) {
             return null;
+        }
+
+        if ($this->isDummy()) {
+            return $this->dummy->tokenBalance($holder);
         }
 
         try {
@@ -135,18 +199,63 @@ class SafePayController extends Controller
             'wallet_address' => ['required', 'regex:/^0x[a-fA-F0-9]{40}$/'],
         ]);
 
+        $address = strtolower($data['wallet_address']);
+        $takenByOther = Wallet::where('wallet_address', $address)
+            ->where('user_id', '!=', Auth::id())
+            ->exists();
+
+        if ($takenByOther) {
+            return response()->json([
+                'ok' => false,
+                'message' => 'Alamat wallet ini sudah terdaftar pada akun lain.',
+            ], 422);
+        }
+
         Wallet::updateOrCreate(
             ['user_id' => Auth::id()],
-            ['wallet_address' => strtolower($data['wallet_address'])],
+            ['wallet_address' => $address],
         );
 
         return response()->json(['ok' => true]);
     }
 
+    /** Putuskan alamat wallet yang tertaut pada akun yang sedang login. */
+    public function unbindWallet()
+    {
+        Wallet::where('user_id', Auth::id())->delete();
+
+        $hint = $this->isDummy()
+            ? 'Wallet dummy berhasil diputuskan. Klik Hubungkan Wallet Dummy untuk membuat atau memilih wallet baru.'
+            : 'Wallet berhasil diputuskan. Klik Connect MetaMask untuk menautkan wallet lain.';
+
+        return redirect()->route('dashboard')->with('status', $hint);
+    }
+
+    /** Isi saldo simulasi (+1.000 USDT) khusus mode dummy wallet. */
+    public function topUpWallet()
+    {
+        abort_unless($this->isDummy(), 404);
+
+        $address = Auth::user()->address();
+        if (! $address) {
+            return back()->with('error', 'Hubungkan Wallet Dummy terlebih dahulu sebelum isi saldo.');
+        }
+
+        $newBalance = $this->dummy->topUp($address, 1000);
+
+        return back()->with('status', 'Berhasil top-up +1.000 USDT simulasi. Saldo sekarang: '.number_format($newBalance, 0, ',', '.').' USDT.');
+    }
+
     public function storeOrder(Request $request)
     {
+        abort_unless(Auth::user()->hasRole('buyer'), 403, 'Hanya pembeli yang boleh membuat pesanan.');
+
         $data = $request->validate([
-            'seller_id' => ['required', 'exists:users,id', 'different:'.Auth::id()],
+            'seller_id' => [
+                'required',
+                Rule::exists('users', 'id')->where('role', 'seller'),
+                'different:'.Auth::id(),
+            ],
             'product_name' => ['required', 'string', 'max:255'],
             'amount' => ['required', 'integer', 'min:1'],
         ]);
@@ -184,9 +293,10 @@ class SafePayController extends Controller
         $user = Auth::user();
 
         $allowed = match ($action) {
-            'pay' => $user->hasRole('buyer') && $order->buyer_id === $user->id,
-            'confirm', 'refund', 'dispute' => $user->hasRole('buyer') && $order->buyer_id === $user->id,
+            'pay', 'confirm', 'refund' => $user->hasRole('buyer') && $order->buyer_id === $user->id,
             'ship' => $user->hasRole('seller') && $order->seller_id === $user->id,
+            'dispute' => ($user->hasRole('buyer') && $order->buyer_id === $user->id)
+                || ($user->hasRole('seller') && $order->seller_id === $user->id),
             'resolve' => $user->hasRole('validator') && strtolower((string) $user->address()) === strtolower((string) config('safepay.arbiter')),
             default => false,
         };
@@ -208,7 +318,7 @@ class SafePayController extends Controller
      */
     public function manualAction(Request $request, Order $order)
     {
-        abort_unless(config('safepay.mode') === 'manual', 404);
+        abort_unless(in_array(config('safepay.mode'), ['manual', 'dummy'], true), 404);
 
         $data = $request->validate([
             'action' => ['required', 'in:'.implode(',', array_keys(self::EVENT_FOR))],
@@ -234,6 +344,7 @@ class SafePayController extends Controller
         }
 
         $params = [
+            'actor' => Auth::user()?->address(),
             'buyer' => $order->buyer?->address(),
             'seller' => $order->seller?->address(),
             'arbiter' => config('safepay.arbiter'),
@@ -250,11 +361,13 @@ class SafePayController extends Controller
         }
 
         if (in_array(null, [$params['buyer'], $params['seller']], true)) {
-            return back()->with('error', 'Wallet pelaku belum terdaftar. Jalankan: php artisan db:seed');
+            return back()->with('error', 'Wallet pembeli atau penjual belum terhubung. Hubungkan wallet terlebih dahulu.');
         }
 
         try {
-            $result = $this->chain->run($action, $params);
+            $result = $this->isDummy()
+                ? $this->dummy->execute($action, $params)
+                : $this->chain->run($action, $params);
         } catch (\Throwable $e) {
             return back()->with('error', 'Aksi blockchain gagal: '.$e->getMessage());
         }
@@ -295,7 +408,24 @@ class SafePayController extends Controller
                     return back()->with('error', "Verifikasi blockchain GAGAL untuk PaymentCreated {$data['tx_hash']}. Hash tidak memuat event PaymentCreated yang sah dari kontrak escrow.");
                 }
 
+                if (Escrow::where('contract_id', $id)->exists()) {
+                    return back()->with('error', "Escrow id {$id} sudah terhubung ke pesanan lain.");
+                }
+
+                $payment = $this->reader->payment($id);
+                $expectedBuyer = strtolower((string) $order->buyer?->address());
+                $expectedSeller = strtolower((string) $order->seller?->address());
+
+                if (
+                    strtolower($payment['buyer']) !== $expectedBuyer
+                    || strtolower($payment['seller']) !== $expectedSeller
+                    || (int) $payment['amount'] !== (int) $order->amount
+                ) {
+                    return back()->with('error', "Verifikasi blockchain GAGAL: pembeli, penjual, atau nominal pada transaksi on-chain (id {$id}) tidak cocok dengan pesanan #{$order->id}.");
+                }
+
                 $data['contract_id'] = $id;
+                $data['deadline'] = $payment['deadline'] ?: ($data['deadline'] ?? null);
             } else {
                 $escrow = $order->escrow;
 
@@ -346,24 +476,34 @@ class SafePayController extends Controller
             'status' => 'CREATED',
         ]);
 
+        $chainStatus = $this->chainStatus($escrow);
+
         $escrow->update([
             'contract_id' => $extra['contract_id'] ?? $escrow->contract_id,
             'deadline' => $extra['deadline'] ?? $escrow->deadline,
-            'status' => $this->chainStatus($escrow) ?? self::statusFor($event) ?? $escrow->status,
+            'status' => $chainStatus ?? self::statusFor($event) ?? $escrow->status,
         ]);
 
         if ($event === 'Disputed') {
+            $actor = Auth::user()?->name ? 'Diajukan '.Auth::user()->name : 'Diajukan peserta';
             Dispute::updateOrCreate(
                 ['escrow_id' => $escrow->id],
-                ['reason' => ($extra['reason'] ?? null) ?: 'Diajukan pembeli', 'status' => 'OPEN'],
+                ['reason' => ($extra['reason'] ?? null) ?: $actor, 'status' => 'OPEN'],
             );
         }
 
         if ($event === 'DisputeResolved') {
-            $escrow->dispute?->update(['status' => 'RESOLVED', 'resolution' => 'Diputus validator']);
+            $resolution = match ($chainStatus) {
+                'RELEASED' => 'Diputus validator → dana ke penjual',
+                'REFUNDED' => 'Diputus validator → dana kembali ke pembeli',
+                default => 'Diputus validator',
+            };
+            $escrow->dispute?->update(['status' => 'RESOLVED', 'resolution' => $resolution]);
         }
 
-        $receipt = $this->reader->receipt($txHash);
+        $receipt = $this->isDummy()
+            ? ($this->dummy->receipt($txHash) ?? [])
+            : $this->reader->receipt($txHash);
 
         BlockchainTransaction::updateOrCreate(
             ['tx_hash' => strtolower($txHash)],
@@ -377,7 +517,7 @@ class SafePayController extends Controller
         return redirect()->route('dashboard')->with('status', sprintf(
             '%s tercatat on-chain. Status kontrak: %s. Hash: %s',
             $event,
-            $this->chainStatus($escrow) ?? 'tidak terbaca',
+            $chainStatus ?? 'tidak terbaca',
             $txHash,
         ));
     }
@@ -385,6 +525,10 @@ class SafePayController extends Controller
     /** payments(id) dari kontrak. Id 0 SAH — itu pembayaran pertama. */
     private function chainPayment(int $id): ?array
     {
+        if ($this->isDummy()) {
+            return $this->dummy->payment($id);
+        }
+
         try {
             return $this->reader->payment($id);
         } catch (\Throwable) {
@@ -400,7 +544,7 @@ class SafePayController extends Controller
 
     public function explorer(Request $request)
     {
-        $txs = BlockchainTransaction::with('escrow.order.buyer', 'escrow.order.seller')
+        $txs = BlockchainTransaction::with('escrow.order')
             ->when($request->filled('tx'), fn ($q) => $q->where('tx_hash', 'like', '%'.$request->query('tx').'%'))
             ->latest()
             ->get();
@@ -428,7 +572,9 @@ class SafePayController extends Controller
         $error = null;
 
         try {
-            $onChain = $this->reader->receipt($txHash);
+            $onChain = $this->isDummy()
+                ? $this->dummy->receipt($txHash)
+                : $this->reader->receipt($txHash);
         } catch (\Throwable $e) {
             $error = $e->getMessage();
         }
@@ -458,6 +604,10 @@ class SafePayController extends Controller
     /** ChainReader melempar kalau node Hardhat mati; dashboard tetap harus terbuka. */
     private function safeBalance(): ?int
     {
+        if ($this->isDummy()) {
+            return $this->dummy->escrowBalance();
+        }
+
         try {
             return $this->reader->escrowBalance();
         } catch (\Throwable) {

@@ -15,9 +15,16 @@ class ChainReader
 {
     private const STATUS = ['CREATED', 'FUNDED', 'SHIPPED', 'RELEASED', 'REFUNDED', 'DISPUTED'];
 
+    /** Cache ringan per-request agar tidak memanggil RPC berulang untuk data yang sama. */
+    private array $paymentCache = [];
+
+    private array $balanceCache = [];
+
+    private array $receiptCache = [];
+
     public function rpc(string $method, array $params = []): mixed
     {
-        $res = Http::timeout(10)->post(config('safepay.rpc'), [
+        $res = Http::connectTimeout(3)->timeout(10)->post(config('safepay.rpc'), [
             'jsonrpc' => '2.0',
             'id' => 1,
             'method' => $method,
@@ -43,10 +50,14 @@ class ChainReader
     /** payments(uint256) -> buyer, seller, amount, status, deadline */
     public function payment(int $id): array
     {
+        if (isset($this->paymentCache[$id])) {
+            return $this->paymentCache[$id];
+        }
+
         $raw = substr($this->call('0x87d81789'.str_pad(dechex($id), 64, '0', STR_PAD_LEFT)), 2);
         $word = fn (int $i) => substr($raw, $i * 64, 64);
 
-        return [
+        return $this->paymentCache[$id] = [
             'buyer' => '0x'.substr($word(0), 24),
             'seller' => '0x'.substr($word(1), 24),
             'amount' => hexdec($word(2)),
@@ -64,15 +75,27 @@ class ChainReader
     /** Saldo mIDR milik sebuah wallet. `to` = kontrak token, argumen = pemegang saldo. */
     public function tokenBalance(string $holder): int
     {
+        $key = strtolower($holder);
+
+        if (isset($this->balanceCache[$key])) {
+            return $this->balanceCache[$key];
+        }
+
         $data = '0x70a08231'.str_pad(substr($holder, 2), 64, '0', STR_PAD_LEFT);
         // ponytail: hexdec pakai float kalau > PHP_INT_MAX. Nominal demo aman.
         // Upgrade ke bcmath kalau saldo token bisa lebih dari 9e18.
-        return (int) hexdec($this->call($data, config('safepay.token')));
+        return $this->balanceCache[$key] = (int) hexdec($this->call($data, config('safepay.token')));
     }
 
     public function receipt(string $txHash): array
     {
-        return (array) $this->rpc('eth_getTransactionReceipt', [$txHash]);
+        $key = strtolower($txHash);
+
+        if (isset($this->receiptCache[$key])) {
+            return $this->receiptCache[$key];
+        }
+
+        return $this->receiptCache[$key] = (array) $this->rpc('eth_getTransactionReceipt', [$txHash]);
     }
 
     /**

@@ -6,7 +6,7 @@ use Illuminate\Database\Eloquent\Model;
 
 class Wallet extends Model
 {
-    protected $fillable = ['user_id', 'wallet_address'];
+    protected $fillable = ['user_id', 'wallet_address', 'balance'];
 
     public function user()
     {

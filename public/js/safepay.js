@@ -5,10 +5,9 @@
   let provider, signer, escrow, token, abi = {};
 
   const csrf = () => document.querySelector('meta[name=csrf-token]').content;
-  const addr = (a) => a.slice(0, 10) + "…" + a.slice(-6);
+  const addr = (a) => a ? a.slice(0, 10) + "…" + a.slice(-6) : "";
   const say = (msg) => {
     const el = document.getElementById("flash");
-    // #flash dirender dengan display:none supaya tidak tampil kosong; buka saat dipakai.
     if (el) { el.textContent = msg; el.className = "flash ok"; el.style.display = ""; }
   };
 
@@ -17,6 +16,38 @@
     if (el) { el.textContent = msg; el.className = "flash err"; el.style.display = ""; }
     else alert(msg);
   };
+
+  function isUnrecognizedChainError(e) {
+    const codes = [e?.code, e?.error?.code, e?.info?.error?.code, e?.data?.originalError?.code];
+    if (codes.some((c) => c === 4902 || String(c) === "4902")) return true;
+    const msg = String(e?.message || e?.shortMessage || "").toLowerCase();
+    return msg.includes("4902") || msg.includes("unrecognized chain");
+  }
+
+  async function ensureChain() {
+    const hex = cfg.chainHex;
+    try {
+      await window.ethereum.request({
+        method: "wallet_switchEthereumChain",
+        params: [{ chainId: hex }],
+      });
+    } catch (e) {
+      // 4902 = jaringan belum dikenal MetaMask -> daftarkan jaringan Hardhat server.
+      if (isUnrecognizedChainError(e)) {
+        await window.ethereum.request({
+          method: "wallet_addEthereumChain",
+          params: [{
+            chainId: hex,
+            chainName: "SafePay Hardhat Local",
+            nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+            rpcUrls: [cfg.rpc],
+          }],
+        });
+      } else {
+        throw e;
+      }
+    }
+  }
 
   async function loadAbi() {
     if (abi.escrow) return abi;
@@ -28,49 +59,82 @@
     return abi;
   }
 
-  async function connect() {
-    if (!window.ethereum) return alert2("MetaMask tidak ada. Pasang ekstensi MetaMask dulu di browser ini.");
-    provider = new ethers.BrowserProvider(window.ethereum);
-    await provider.send("eth_requestAccounts", []);
-
-    const hex = cfg.chainHex;
-    try {
-      await provider.send("wallet_switchEthereumChain", [{ chainId: hex }]);
-    } catch (e) {
-      // 4902 = jaringan belum dikenal MetaMask -> daftarkan jaringan Hardhat server.
-      if (e.code === 4902) {
-        await provider.send("wallet_addEthereumChain", [{
-          chainId: hex,
-          chainName: "SafePay Hardhat Local",
-          nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
-          rpcUrls: [cfg.rpc],
-        }]);
-      } else { throw e; }
+  async function connect(silent) {
+    if (!window.ethereum) {
+      if (!silent) alert2("MetaMask tidak ada. Pasang ekstensi MetaMask (atau buka lewat browser aplikasi MetaMask Mobile).");
+      return;
     }
 
+    const accounts = await window.ethereum.request({
+      method: silent ? "eth_accounts" : "eth_requestAccounts",
+    });
+    if (!accounts || !accounts.length) return;
+
+    await ensureChain();
+
+    provider = new ethers.BrowserProvider(window.ethereum);
     signer = await provider.getSigner();
     await loadAbi();
     escrow = new ethers.Contract(cfg.escrow, abi.escrow, signer);
     token = new ethers.Contract(cfg.token, abi.token, signer);
 
     const me = await signer.getAddress();
-    document.querySelectorAll("[data-wallet]").forEach((el) => { el.textContent = addr(me); });
+    const expected = (cfg.expectedWallet || "").toLowerCase();
+    const mismatch = expected && me.toLowerCase() !== expected;
 
-    await fetch(cfg.routes.wallet, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-CSRF-TOKEN": csrf() },
-      body: JSON.stringify({ wallet_address: me }),
-    });
+    // Jangan timpa alamat wallet terdaftar milik akun demo dengan akun MetaMask acak.
+    if (!expected) {
+      const res = await fetch(cfg.routes.wallet, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-TOKEN": csrf() },
+        body: JSON.stringify({ wallet_address: me }),
+      });
+      if (res.ok) {
+        window.location.reload();
+        return;
+      } else {
+        const body = await res.json().catch(() => ({}));
+        alert2(body.message || "Gagal menautkan wallet. Coba pilih akun lain di MetaMask.");
+        return;
+      }
+    } else if (!mismatch) {
+      document.querySelectorAll("[data-wallet]").forEach((el) => {
+        el.className = "tag s3";
+        el.textContent = "● Wallet: " + addr(me);
+      });
+    }
 
     await balances();
-    say("Wallet tersambung: " + me);
+
+    if (mismatch) {
+      alert2("Peringatan: MetaMask aktif (" + addr(me) + ") berbeda dengan wallet terdaftar akun ini (" + addr(cfg.expectedWallet) + "). Ganti akun di MetaMask atau klik Putuskan Wallet.");
+    } else if (!silent) {
+      say("Wallet tersambung: " + me);
+    }
+  }
+
+  async function disconnectWallet() {
+    if (!confirm("Putuskan wallet dari akun ini? Anda bisa menghubungkan wallet lain setelahnya.")) return;
+    if (window.ethereum) {
+      try {
+        await window.ethereum.request({
+          method: "wallet_revokePermissions",
+          params: [{ eth_accounts: {} }],
+        });
+      } catch (_) {}
+    }
+    const form = document.getElementById("disconnect-wallet-form");
+    if (form) form.submit();
   }
 
   async function balances() {
     if (!token || !signer) return;
     const me = await signer.getAddress();
-    const [mine, held] = await Promise.all([token.balanceOf(me), token.balanceOf(cfg.escrow)]);
-    const fmt = (v) => "Rp " + Number(v).toLocaleString("id-ID");
+    const expected = (cfg.expectedWallet || "").toLowerCase();
+    // Jika MetaMask sedang berada di akun lain, tetap tampilkan saldo milik akun login agar tidak membingungkan.
+    const holder = expected || me;
+    const [mine, held] = await Promise.all([token.balanceOf(holder), token.balanceOf(cfg.escrow)]);
+    const fmt = (v) => Number(v).toLocaleString("id-ID") + " USDT";
     document.querySelectorAll("[data-bal=mine]").forEach((el) => { el.textContent = fmt(mine); });
     document.querySelectorAll("[data-bal=escrow]").forEach((el) => { el.textContent = fmt(held); });
   }
@@ -91,8 +155,15 @@
   }
 
   async function run(btn) {
-    if (!signer) await connect();
+    if (!signer) await connect(false);
     if (!signer) return;
+
+    const me = (await signer.getAddress()).toLowerCase();
+    const expected = (cfg.expectedWallet || "").toLowerCase();
+    if (expected && me !== expected) {
+      return alert2("Akun MetaMask aktif (" + addr(me) + ") tidak cocok dengan wallet akun login ini (" + addr(cfg.expectedWallet) + "). Ganti akun di MetaMask dulu.");
+    }
+
     const label = btn.textContent;
     btn.disabled = true;
     btn.textContent = "Cek MetaMask…";
@@ -106,9 +177,9 @@
       switch (btn.dataset.act) {
         case "pay": {
           // approve wajib lebih dulu: kontrak menarik dana via transferFrom.
-          btn.textContent = "Approve mIDR…";
+          btn.textContent = "1/2 Approve USDT…";
           await (await token.approve(cfg.escrow, amount)).wait();
-          btn.textContent = "Kunci dana di escrow…";
+          btn.textContent = "2/2 Kunci dana di escrow…";
           const tx = await escrow.createPayment(btn.dataset.seller, amount, deadline);
           await tx.wait();
           return report(orderId, "PaymentCreated", tx.hash, { contract_id: id, deadline: deadline.toString() });
@@ -129,10 +200,21 @@
           const reason = prompt("Alasan sengketa:", "Barang tidak sesuai deskripsi");
           if (!reason) throw new Error("dibatalkan");
           const tx = await escrow.raiseDispute(id, reason); await tx.wait();
-          return report(orderId, "Disputed", tx.hash);
+          return report(orderId, "Disputed", tx.hash, { reason });
         }
         case "resolve": {
-          const toSeller = confirm("OK = dana ke PENJUAL\nCancel = dana kembali ke PEMBELI");
+          const hasAttr = typeof btn.dataset.toSeller !== "undefined";
+          const toSeller = hasAttr
+            ? btn.dataset.toSeller === "1"
+            : confirm("OK = dana ke PENJUAL\nCancel = dana kembali ke PEMBELI");
+          if (hasAttr) {
+            const ok = confirm(
+              toSeller
+                ? "Putuskan sengketa: kirim dana ke PENJUAL?"
+                : "Putuskan sengketa: kembalikan dana ke PEMBELI?"
+            );
+            if (!ok) throw new Error("dibatalkan");
+          }
           const tx = await escrow.resolveDispute(id, toSeller); await tx.wait();
           return report(orderId, "DisputeResolved", tx.hash);
         }
@@ -147,13 +229,15 @@
   document.addEventListener("click", (ev) => {
     const btn = ev.target.closest("[data-act]");
     if (btn) { ev.preventDefault(); run(btn); }
-    if (ev.target.closest("#connect")) { ev.preventDefault(); connect().catch((e) => alert2(e.message)); }
+    if (ev.target.closest("#connect")) { ev.preventDefault(); connect(false).catch((e) => alert2(e.shortMessage || e.message || String(e))); }
+    if (ev.target.closest("#disconnect-wallet")) { ev.preventDefault(); disconnectWallet(); }
     if (ev.target.id === "refresh-bal") { ev.preventDefault(); balances(); }
   });
 
   // MetaMask ganti akun/jaringan di tengah demo: sambung ulang otomatis.
-  window.ethereum?.on?.("accountsChanged", () => connect().catch(() => {}));
-  window.ethereum?.on?.("chainChanged", () => connect().catch(() => {}));
+  window.ethereum?.on?.("accountsChanged", () => connect(true).catch(() => {}));
+  window.ethereum?.on?.("chainChanged", () => connect(true).catch(() => {}));
 
-  if (window.ethereum) connect().catch(() => {});
+  // Sambung diam-diam hanya jika MetaMask sudah pernah diizinkan pada situs ini.
+  if (window.ethereum) connect(true).catch(() => {});
 })();

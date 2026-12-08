@@ -1,0 +1,47 @@
+FROM php:8.4-apache
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git \
+        unzip \
+        libpq-dev \
+        libsqlite3-dev \
+    && docker-php-ext-install -j$(nproc) pdo pdo_mysql pdo_pgsql pdo_sqlite \
+    && a2enmod rewrite \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+
+WORKDIR /var/www/html
+
+COPY composer.json composer.lock ./
+RUN composer install --no-dev --optimize-autoloader --no-interaction --no-scripts
+
+COPY . .
+
+RUN rm -f bootstrap/cache/*.php \
+    && mkdir -p storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs bootstrap/cache \
+    && chmod -R 777 storage bootstrap/cache \
+    && sed -i 's/\r$//' docker/entrypoint.sh \
+    && chmod +x docker/entrypoint.sh \
+    && sed -i 's!/var/www/html!/var/www/html/public!g' /etc/apache2/sites-available/000-default.conf \
+    && printf '<Directory /var/www/html/public>\n\tAllowOverride All\n\tRequire all granted\n</Directory>\n' > /etc/apache2/conf-available/laravel.conf \
+    && a2enconf laravel
+
+ENV APP_ENV=production \
+    APP_DEBUG=false \
+    LOG_CHANNEL=stderr \
+    SESSION_DRIVER=cookie \
+    CACHE_STORE=array \
+    DB_CONNECTION=sqlite \
+    DB_DATABASE=/tmp/database.sqlite \
+    VIEW_COMPILED_PATH=/tmp/views \
+    APP_SERVICES_CACHE=/tmp/services.php \
+    APP_PACKAGES_CACHE=/tmp/packages.php \
+    APP_CONFIG_CACHE=/tmp/config.php \
+    APP_ROUTES_CACHE=/tmp/routes.php \
+    APP_EVENTS_CACHE=/tmp/events.php \
+    SAFEPAY_MODE=dummy
+
+EXPOSE 80
+
+ENTRYPOINT ["/var/www/html/docker/entrypoint.sh"]
